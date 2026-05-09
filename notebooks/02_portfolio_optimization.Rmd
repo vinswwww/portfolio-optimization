@@ -1,0 +1,967 @@
+---
+title: "Portfolios Optimization"
+author: Shawn Wen
+output: html_document
+---
+
+This notebook studies mean-variance portfolio optimization using five Vanguard ETFs. The analysis includes global minimum variance portfolios, efficient frontiers, tangency portfolios, and portfolio constraints under different return targets.
+
+#### Contents
+1. Data Loading
+2. Preparing Inputs
+3. Portfolio Optimization Analysis
+4. Portfolio Analysis Without Bonds
+5. Asset Allocation Under Return Target
+
+## 1. Data Loading
+```{r, message=FALSE, warning=FALSE, echo=FALSE}
+options(digits = 4, width = 90)
+
+library(IntroCompFinR)
+library(PerformanceAnalytics)
+library(quantmod)
+library(boot)
+library(corrplot)
+library(xtable)
+library(knitr)
+library(lubridate)
+library(tidyverse)
+library(gridExtra)
+library(knitr)
+library(kableExtra)
+```
+
+The cleaned monthly return data were exported from Notebook 1 and are loaded here from the `data/` folder.
+
+```{r, echo=FALSE}
+returns_path <- c("../data/returns.csv", "data/returns.csv")
+returns_df <- read.csv(returns_path[file.exists(returns_path)][1], check.names = FALSE)
+
+names(returns_df)[1] <- "Date"
+
+parse_project_date <- function(x) {
+  x <- as.character(x)
+  d <- as.Date(x, format = "%Y-%m-%d")
+  if (all(is.na(d))){
+    d <- as.Date(zoo::as.yearmon(x, "%b %Y"), frac = 1)
+  }
+  return(d)
+}
+
+returns_df$Date <- parse_project_date(returns_df$Date)
+
+projectReturns <- xts(returns_df[, -1], order.by = returns_df$Date)
+```
+
+```{r, echo=FALSE}
+head(projectReturns)
+```
+
+## 2. Preparing Inputs for Portfolio Optimization
+
+Monthly sample means and covariance estimates are used as inputs for portfolio optimization.
+
+```{r, echo=FALSE}
+muhat.vals <- colMeans(projectReturns)
+cov.mat <- cov(projectReturns)
+sigmahat.vals = apply(projectReturns, 2, sd)
+assets <- colnames(projectReturns)
+n_assets <- length(assets)
+rf <- 0.02 / 12
+rf.annual = 0.02
+
+input_table <- data.frame(
+  ETF = assets,
+  Mean_Return = as.numeric(muhat.vals),
+  Volatility = as.numeric(apply(projectReturns, 2, sd))
+)
+
+kable(
+  input_table, 
+  digits = 4, 
+  caption = "Estimated Monthly Returns and Volatilities"
+  )%>%
+  kable_styling(
+    full_width = FALSE, 
+    position = "center",
+    font_size = 15
+    ) %>%
+  column_spec(1, width = "8em") %>%
+  column_spec(2, width = "6em") %>%
+  column_spec(3, width = "6em")
+```
+
+### Correlation Structure Across ETFs
+Diversification benefits in portfolio optimization depend heavily on the correlation structure among assets. Lower correlations across ETFs can reduce overall portfolio volatility and improve the risk-return tradeoff.
+
+```{r, echo=FALSE}
+corrplot(
+  cor(projectReturns),
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  number.cex = 0.7
+)
+```
+
+```{r, include=FALSE}
+png("../figures/correlation_heatmap.png",
+    width = 1000,
+    height = 800,
+    res = 150)
+
+corrplot(
+  cor(projectReturns),
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  number.cex = 0.7
+)
+
+dev.off()
+```
+
+Equity ETFs show substantially higher correlations with one another than with BND, supporting the diversification role of fixed income assets.
+
+## 3. Portfolio Optimizaiton Analysis
+
+### 3.1. Equally-Weighted Portfolio Benchmark
+
+The equal-weighted portfolio achieves an annual return of 9.83% with lower volatility than most individual equity ETFs.
+
+```{r, echo=FALSE}
+equalWeight.portfolio = getPortfolio(muhat.vals, cov.mat, weights=rep(1,5)/5)
+```
+
+```{r, echo=FALSE}
+annual.mean.ewp = equalWeight.portfolio$er * 12
+annual.sigma.ewp = equalWeight.portfolio$sd * sqrt(12)
+annualSharpeRatio.ewp = (annual.mean.ewp - rf.annual) / annual.sigma.ewp
+``` 
+
+```{r, echo=FALSE}
+W = 100000
+ew.VaR_1 = W * (equalWeight.portfolio$er + qnorm(0.01) * equalWeight.portfolio$sd)
+ew.VaR_5 = W * (equalWeight.portfolio$er + qnorm(0.05) * equalWeight.portfolio$sd)
+```
+
+```{r, echo=FALSE}
+ew_table <- data.frame(
+  Metric = c("Monthly Return", "Monthly Volatility", "Annual Return",
+             "Annual Volatility", "Annual Sharpe"),
+  Value = c(
+    sprintf("%.5f", equalWeight.portfolio$er),
+    sprintf("%.5f", equalWeight.portfolio$sd),
+    sprintf("%.5f", annual.mean.ewp),
+    sprintf("%.5f", annual.sigma.ewp),
+    sprintf("%.4f", annualSharpeRatio.ewp)
+  )
+)
+
+kable(
+  ew_table,
+  caption = "EWP Summary",
+  digits = 5,
+  align = "c",
+  row.names = FALSE
+)  %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  ) %>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+### 3.2. Global Minimum Variance Portfolio
+
+The unconstrained(allowing short-sale) GMVP assigns short exposure to VTI and VEA, while allocating heavily toward BND.
+
+Although the portfolio achieves the lowest volatility, its expected return is negative and its Sharpe ratio remains substantially below the major equity ETFs.
+
+```{r, echo=FALSE}
+gmin.port <- globalMin.portfolio(muhat.vals, cov.mat)
+gmin.VaR_1 = W * (gmin.port$er + qnorm(0.01) * gmin.port$sd)
+gmin.VaR_5 = W * (gmin.port$er + qnorm(0.05) * gmin.port$sd)
+
+annual.mean.gmvp <- gmin.port$er * 12
+annual.sigma.gmvp <- gmin.port$sd * sqrt(12)
+annualSharpeRatio.gmvp <- (annual.mean.gmvp - rf.annual) / annual.sigma.gmvp
+
+gmvp_summary <- data.frame(
+  Metric = c("Monthly Return", "Monthly Volatility", "Annual Return",
+             "Annual Volatility", "Annual Sharpe"),
+  Value = c(
+    sprintf("%.4f", gmin.port$er),
+    sprintf("%.4f", gmin.port$sd),
+    sprintf("%.4f", annual.mean.gmvp),
+    sprintf("%.4f", annual.sigma.gmvp),
+    sprintf("%.3f", annualSharpeRatio.gmvp)
+  )
+)
+
+gmvp_weights <- data.frame(
+  ETF = names(gmin.port$weights),
+  Weight = sprintf("%.4f", as.numeric(gmin.port$weights))
+)
+```
+
+```{r, echo=FALSE}
+kable(
+  gmvp_summary,
+  col.names = c("Metric", "Value"),
+  align = c("l","c"),
+  caption = "GMVP Summary",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  ) %>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+```{r, echo=FALSE}
+kable(
+  gmvp_weights,
+  col.names = c("ETF", "Weight"),
+  caption = "GMVP Weights",
+  align = c("c","c"),
+  row.names = FALSE,
+  digits = 4
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed"),
+    position = "center",
+    font_size = 15
+  ) %>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+### 3.3. Efficient Frontier and Portfolio Comparison
+
+The efficient frontier identifies the set of portfolios that deliver the highest expected return for each level of risk. The figure below shows the frontier together with the five ETFs, the global minimum variance portfolio (GMVP), and the equal-weighted portfolio (EWP).
+
+```{r, echo=FALSE,fig.width=9, fig.height=6}
+ef = efficient.frontier(muhat.vals, cov.mat, alpha.min=-1, alpha.max=1, nport=2000)
+plot(ef$sd, ef$er,
+     type = "l",
+     lwd = 3,
+     col = "navy",
+     xlab = "Monthly Volatility (SD)",
+     ylab = "Monthly Expected Return",
+     main = "Efficient Frontier")
+
+# Add individual ETFs
+points(sigmahat.vals, muhat.vals, pch = 16, cex = 1)
+text(sigmahat.vals, muhat.vals,
+     labels = names(muhat.vals),
+     pos = 4, cex = 0.9)
+
+# Add GMVP
+points(gmin.port$sd, gmin.port$er, pch = 19, col = "red", cex = 1.3)
+text(gmin.port$sd, gmin.port$er,
+     labels = "GMVP",
+     pos = 4, col = "red", cex = 0.9)
+
+# Add Equal-Weighted Portfolio
+points(equalWeight.portfolio$sd, equalWeight.portfolio$er, pch = 19, col = "darkgreen", cex = 1.3)
+text(equalWeight.portfolio$sd, equalWeight.portfolio$er,
+     labels = "EWP",
+     pos = 4, col = "darkgreen", cex = 0.9)
+
+legend("topleft",
+       legend = c("Efficient Frontier", "GMVP", "Equal-Weighted Portfolio", "Individual ETFs"),
+       col = c("navy", "red", "darkgreen", "black"),
+       lwd = c(3, NA, NA, NA),
+       pch = c(NA, 19, 19, 16),
+       bty = "n")
+abline(h = rf, lty = 2, col = "blue")
+```
+
+```{r, echo=FALSE}
+frontier_summary <- data.frame(
+  Portfolio = c("GMVP", "Equal-Weighted Portfolio"),
+  `Expected Return` = sprintf("%.4f", c(gmin.port$er, equalWeight.portfolio$er)),
+  `Volatility` = sprintf("%.4f", c(gmin.port$sd, equalWeight.portfolio$sd))
+)
+
+kable(
+  frontier_summary,
+  col.names = c("Portfolio", "Expected Return", "Volatility"),
+  caption = "Comparison of Key Portfolios on the Efficient Frontier",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center",
+    font_size = 15
+  )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+The GMVP lies at the left-most point of the frontier and achieves the lowest volatility, while the equal-weighted portfolio offers a higher expected return at greater risk. The individual ETFs lie away from the frontier, showing that diversification can improve portfolio efficiency relative to holding a single asset.
+
+Portfolios located below the frontier are inefficient because they deliver lower expected return for equivalent risk.
+
+### 3.5. No-Short-Sales GMVP
+
+```{r, echo=FALSE}
+gmin.port.ns <- globalMin.portfolio(muhat.vals, cov.mat, shorts = FALSE)
+gmin.ns.VaR_1 <- W * (gmin.port.ns$er + qnorm(0.01) * gmin.port.ns$sd)
+gmin.ns.VaR_5 <- W * (gmin.port.ns$er + qnorm(0.05) * gmin.port.ns$sd)
+annual.mean.gmvp.ns  <- gmin.port.ns$er * 12
+annual.sigma.gmvp.ns <- gmin.port.ns$sd * sqrt(12)
+annualSharpeRatio.gmvp.ns <- (annual.mean.gmvp.ns - rf.annual) / annual.sigma.gmvp.ns
+
+gmvp_ns_summary <- data.frame(
+  Metric = c("Monthly Return",
+             "Monthly Volatility",
+             "Annual Return",
+             "Annual Volatility",
+             "Annual Sharpe"),
+  Value = c(
+    round(gmin.port.ns$er, 5),
+    round(gmin.port.ns$sd, 5),
+    round(annual.mean.gmvp.ns, 5),
+    round(annual.sigma.gmvp.ns, 5),
+    round(annualSharpeRatio.gmvp.ns, 5)
+  )
+)
+
+kable(
+  gmvp_ns_summary,
+  caption = "No-Short-Sales GMVP Summary",
+  align = "c",
+  digits = 4,
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center"
+  )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+
+gmvp_ns_weights <- data.frame(
+  ETF = names(gmin.port.ns$weights),
+  Weight = round(as.numeric(gmin.port.ns$weights), 4)
+)
+
+kable(
+  gmvp_ns_weights,
+  caption = "No-Short-Sales GMVP Weights",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center"
+  )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+The no-short-sales global minimum variance portfolio places all weight on BND, since short positions are not permitted and BND has the lowest standalone volatility among the five ETFs. This portfolio has slightly higher volatility than the unconstrained GMVP, but it avoids leverage and short exposure, making it more realistic for many investors. Although its expected return and Sharpe ratio remain low, it represents the minimum-risk feasible portfolio under long-only constraints.
+
+### 3.6. Efficient Frontier Without Short Sales
+
+The figure below compares the efficient frontier with and without short sales. Prohibiting short sales shifts the frontier inward, meaning investors must accept either lower expected return for a given level of risk or higher risk for a given target return.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, fig.width=9, fig.height=6}
+ef_short <- efficient.frontier(muhat.vals, cov.mat,
+                               alpha.min = -1, alpha.max = 1,
+                               nport = 2000)
+
+ef_noshort <- efficient.frontier(muhat.vals, cov.mat,
+                                 alpha.min = 0, alpha.max = 1,
+                                 nport = 2000, shorts = FALSE)
+
+plot(ef_short$sd, ef_short$er,
+     type = "l",
+     lwd = 3,
+     col = "navy",
+     xlab = "Portfolio Volatility (SD)",
+     ylab = "Expected Return",
+     main = "Efficient Frontier: With and Without Short Sales")
+
+lines(ef_noshort$sd, ef_noshort$er,
+      lwd = 3,
+      col = "limegreen")
+
+points(sigmahat.vals, muhat.vals, pch = 16, cex = 1)
+text(sigmahat.vals, muhat.vals,
+     labels = names(muhat.vals),
+     pos = 4, cex = 0.9)
+
+points(gmin.port$sd, gmin.port$er, pch = 19, col = "red", cex = 1.3)
+text(gmin.port$sd, gmin.port$er, labels = "GMVP", pos = 4, col = "red", cex = 0.9)
+
+points(equalWeight.portfolio$sd, equalWeight.portfolio$er, pch = 19, col = "brown", cex = 1.3)
+text(equalWeight.portfolio$sd, equalWeight.portfolio$er, labels = "EWP", pos = 4, col = "brown", cex = 0.9)
+
+legend("topleft",
+       legend = c("Short Sales Allowed", "No Short Sales", "GMVP", "Equal-Weighted Portfolio", "Individual ETFs"),
+       col = c("navy", "limegreen", "red", "brown", "black"),
+       lwd = c(3, 3, NA, NA, NA),
+       pch = c(NA, NA, 19, 19, 16),
+       bty = "n")
+```
+```{r, include=FALSE}
+png("../figures/efficient_frontier.png",
+    width = 1200,
+    height = 800,
+    res = 150)
+
+plot(ef_short$sd, ef_short$er,
+     type = "l",
+     lwd = 3,
+     col = "navy",
+     xlab = "Portfolio Volatility (SD)",
+     ylab = "Expected Return",
+     main = "Efficient Frontier: With and Without Short Sales")
+
+lines(ef_noshort$sd, ef_noshort$er,
+      lwd = 3,
+      col = "limegreen")
+
+points(sigmahat.vals, muhat.vals, pch = 16, cex = 1)
+text(sigmahat.vals, muhat.vals,
+     labels = names(muhat.vals),
+     pos = 4, cex = 0.9)
+
+points(gmin.port$sd, gmin.port$er, pch = 19, col = "red", cex = 1.3)
+text(gmin.port$sd, gmin.port$er, labels = "GMVP", pos = 4, col = "red", cex = 0.9)
+
+points(equalWeight.portfolio$sd, equalWeight.portfolio$er, pch = 19, col = "brown", cex = 1.3)
+text(equalWeight.portfolio$sd, equalWeight.portfolio$er, labels = "EWP", pos = 4, col = "brown", cex = 0.9)
+
+legend("topleft",
+       legend = c("Short Sales Allowed", "No Short Sales", "GMVP", "Equal-Weighted Portfolio", "Individual ETFs"),
+       col = c("navy", "limegreen", "red", "brown", "black"),
+       lwd = c(3, 3, NA, NA, NA),
+       pch = c(NA, NA, 19, 19, 16),
+       bty = "n")
+
+dev.off()
+```
+
+Short-sale constraints reduce the feasible investment set and shift the efficient frontier inward, illustrating the tradeoff between flexibility and practical investment restrictions.
+
+### 3.7. Tangency Portfolio
+
+Under the monthly risk-free rate of 0.00167 regardless of short-sales constraint, a tangency portfolio does not exist. This occurs because the global minimum variance portfolio and constrained global minimum portfolio all have expected returns below the risk-free rate, preventing a positively sloped capital market line. Economically, this suggests investors would prefer the risk-free asset to any risky combination in this sample.
+
+### 3.8. Value-at-Risk Analysis
+
+The table below compares one-month normal VaR estimates across portfolio strategies for a $100,000 investment.
+
+```{r, echo=FALSE}
+portfolio_var_table <- data.frame(
+  Portfolio = c(
+    "EWP",
+    "GMVP",
+    "No-Short-Sales GMVP"
+  ),
+  `1% Normal VaR` = sprintf(
+    "$%.0f",
+    abs(c(ew.VaR_1, gmin.VaR_1, gmin.ns.VaR_1))
+  ),
+  `5% Normal VaR` = sprintf(
+    "$%.0f",
+    abs(c(ew.VaR_5, gmin.VaR_5, gmin.ns.VaR_5))
+  )
+)
+
+kable(
+  portfolio_var_table,
+  caption = "One-Month Normal VaR Across Portfolios",
+  align = c("l", "c", "c"),
+  row.names = FALSE,
+  col.names = c("Portfolio", "1% Normal VaR", "5% Normal VaR")
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+The no-short-sales GMVP has slightly higher VaR than the unconstrained GMVP, while the equal-weighted portfolio has the largest downside exposure among the three.
+
+## 4. Portfolio Analysis Without Bonds
+
+The bond ETF dominated the minimum-variance allocation in the full sample. To evaluate robustness, we now re-estimate the portfolio after excluding bonds and focus on the remaining risky assets.
+```{r,echo=FALSE}
+muhat.vals.4 = colMeans(projectReturns[,-2])
+sd.vals.4 = apply(projectReturns[,-2], 2, sd)
+cov.mat.4 = var(projectReturns[,-2])
+```
+
+### 4.1. Tangency Portfolio After Excluding Bonds
+
+After excluding BND, the tangency portfolio can be constructed using the remaining four ETFs and a monthly risk-free rate of 0.00167. The table below summarizes its expected return, volatility, Sharpe ratio, and portfolio weights.
+
+The tangency portfolio allocates the largest weight to VTI and a negative weight to VEA, indicating that VEA contributes less efficiently to the portfolio’s risk-return tradeoff under mean-variance optimization.
+
+```{r, echo=FALSE}
+tp.4asset <- tangency.portfolio(muhat.vals.4, cov.mat.4, rf, shorts = TRUE)
+
+tp.4asset.er <- tp.4asset$er
+tp.4asset.var <- tp.4asset$sd^2
+tp.4asset.sd <- tp.4asset$sd
+sharpeRatio.tp.4asset <- (tp.4asset.er - rf) / tp.4asset.sd
+
+tp_summary <- data.frame(
+  Metric = c("Monthly Return", "Monthly Volatility", "Sharpe Ratio"),
+  Value = c(
+    sprintf("%.4f", tp.4asset.er),
+    sprintf("%.4f", tp.4asset.sd),
+    sprintf("%.3f", sharpeRatio.tp.4asset)
+  )
+)
+
+tp_weights <- data.frame(
+  ETF = names(tp.4asset$weights),
+  Weight = sprintf("%.4f", as.numeric(tp.4asset$weights))
+)
+```
+
+```{r, echo=FALSE}
+kable(
+  tp_summary,
+  col.names = c("Metric", "Value"),
+  caption = "Tangency Portfolio Summary",
+  align = c("l", "c"),
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  ) %>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+```{r, echo=FALSE}
+kable(
+  tp_weights,
+  col.names = c("ETF", "Weight"),
+  caption = "Tangency Portfolio Weights",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  ) %>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+
+```{r, echo=FALSE, fig.width=9, fig.height=6}
+ef.4asset <- efficient.frontier(muhat.vals.4, cov.mat.4,
+                                alpha.min = 0, alpha.max = 1,
+                                nport = 500, shorts = TRUE)
+
+x.tan <- seq(0, max(ef.4asset$sd) * 1.1, by = 0.001)
+mu.p.tbill <- rf + x.tan * ((tp.4asset.er - rf) / tp.4asset.sd)
+
+xvals <- c(ef.4asset$sd, sd.vals.4, tp.4asset.sd, 0)
+yvals <- c(ef.4asset$er, muhat.vals.4, tp.4asset.er, rf, mu.p.tbill)
+
+plot(ef.4asset$sd, ef.4asset$er,
+     type = "l",
+     lwd = 3,
+     col = "blue",
+     xlab = "Portfolio Volatility (SD)",
+     ylab = "Expected Return",
+     main = "Efficient Frontier and Capital Market Line",
+     xlim = c(min(xvals) * 0.98, max(xvals) * 1.02),
+     ylim = c(min(yvals) * 0.98, max(yvals) * 1.02)
+)
+
+points(sd.vals.4, muhat.vals.4, pch = 16)
+text(sd.vals.4, muhat.vals.4,
+     labels = names(muhat.vals.4),
+     pos = 4, cex = 0.9, xpd = TRUE)
+
+points(0, rf, pch = 15, col = "gray40", cex = 1.2)
+text(0, rf, "T-bill", pos = 4, col = "gray40", xpd = TRUE)
+
+points(tp.4asset.sd, tp.4asset.er, pch = 19, col = "darkgreen", cex = 1.3)
+text(tp.4asset.sd, tp.4asset.er,
+     labels = "Tangency",
+     pos = 2, col = "darkgreen", cex = 0.9, xpd = TRUE)
+
+lines(x.tan, mu.p.tbill, col = "orange", lwd = 2)
+
+legend("topleft",
+       legend = c("Efficient Frontier", "Capital Market Line", "Tangency Portfolio", "T-bill", "Individual ETFs"),
+       col = c("blue", "orange", "darkgreen", "gray40", "black"),
+       lwd = c(3, 2, NA, NA, NA),
+       pch = c(NA, NA, 19, 15, 16),
+       bty = "n")
+```
+```{r,include=FALSE}
+png("../figures/efficient_frontier_capital_market.png",
+    width = 1200,
+    height = 800,
+    res = 150)
+
+plot(ef.4asset$sd, ef.4asset$er,
+     type = "l",
+     lwd = 3,
+     col = "blue",
+     xlab = "Portfolio Volatility (SD)",
+     ylab = "Expected Return",
+     main = "Efficient Frontier and Capital Market Line",
+     xlim = c(min(xvals) * 0.98, max(xvals) * 1.02),
+     ylim = c(min(yvals) * 0.98, max(yvals) * 1.02)
+)
+
+points(sd.vals.4, muhat.vals.4, pch = 16)
+text(sd.vals.4, muhat.vals.4,
+     labels = names(muhat.vals.4),
+     pos = 4, cex = 0.9, xpd = TRUE)
+
+points(0, rf, pch = 15, col = "gray40", cex = 1.2)
+text(0, rf, "T-bill", pos = 4, col = "gray40", xpd = TRUE)
+
+points(tp.4asset.sd, tp.4asset.er, pch = 19, col = "darkgreen", cex = 1.3)
+text(tp.4asset.sd, tp.4asset.er,
+     labels = "Tangency",
+     pos = 2, col = "darkgreen", cex = 0.9, xpd = TRUE)
+
+lines(x.tan, mu.p.tbill, col = "orange", lwd = 2)
+
+legend("topleft",
+       legend = c("Efficient Frontier", "Capital Market Line", "Tangency Portfolio", "T-bill", "Individual ETFs"),
+       col = c("blue", "orange", "darkgreen", "gray40", "black"),
+       lwd = c(3, 2, NA, NA, NA),
+       pch = c(NA, NA, 19, 15, 16),
+       bty = "n")
+
+dev.off()
+```
+
+
+The tangency portfolio lies at the point where the capital market line touches the efficient frontier.
+
+### 4.2. Effect of Short-Sale Constraints on the Tangency Portfolio
+
+This section compares tangency portfolios with and without short-sale constraints.
+
+Imposing no-short-sales constraints slightly reduces the Sharpe ratio and producing more realistic portfolio weights.
+
+```{r, echo=FALSE}
+tp.4asset <- tangency.portfolio(muhat.vals.4, cov.mat.4, rf, shorts = TRUE)
+
+tp.4asset.er <- tp.4asset$er
+tp.4asset.sd <- tp.4asset$sd
+annual.mean.tp.4asset <- tp.4asset.er * 12
+annual.sd.tp.4asset <- tp.4asset.sd * sqrt(12)
+annualSharpeRatio.tp.4asset <- (annual.mean.tp.4asset - rf.annual) / annual.sd.tp.4asset
+
+tp.4asset.ns <- tangency.portfolio(muhat.vals.4, cov.mat.4, rf, shorts = FALSE)
+
+tp.4asset.er.ns <- tp.4asset.ns$er
+tp.4asset.sd.ns <- tp.4asset.ns$sd
+annual.mean.tp.4asset.ns <- tp.4asset.er.ns * 12
+annual.sd.tp.4asset.ns <- tp.4asset.sd.ns * sqrt(12)
+annualSharpeRatio.tp.4asset.ns <- (annual.mean.tp.4asset.ns - rf.annual) / annual.sd.tp.4asset.ns
+```
+
+```{r,echo=FALSE}
+tp_compare <- data.frame(
+  Portfolio = c("Tangency (Short Sales Allowed)", "Tangency (No Short Sales)"),
+  `Monthly Return` = c(
+    sprintf("%.4f", tp.4asset.er),
+    sprintf("%.4f", tp.4asset.er.ns)
+  ),
+  `Monthly Volatility` = c(
+    sprintf("%.4f", tp.4asset.sd),
+    sprintf("%.4f", tp.4asset.sd.ns)
+  ),
+  `Annual Sharpe` = c(
+    sprintf("%.3f", annualSharpeRatio.tp.4asset),
+    sprintf("%.3f", annualSharpeRatio.tp.4asset.ns)
+  )
+)
+
+tp_weights_compare <- data.frame(
+  ETF = names(tp.4asset$weights),
+  `Short Sales Allowed` = sprintf("%.4f", as.numeric(tp.4asset$weights)),
+  `No Short Sales` = sprintf("%.4f", as.numeric(tp.4asset.ns$weights))
+)
+```
+
+
+```{r, echo=FALSE}
+kable(
+  tp_compare,
+  col.names = c("Portfolio", "Monthly Return", "Monthly Volatility", "Annual Sharpe"),
+  caption = "Comparison of Tangency Portfolios With and Without Short Sales",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+kable(
+  tp_weights_compare,
+  col.names = c("ETF", "Short Sales Allowed", "No Short Sales"),
+  caption = "Portfolio Weights: With vs Without Short Sales",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+## 5. Strategic Asset Allocation Under Return Targets
+
+This section focuses how optimal portfolio allocations change under different return targets with no-short-sales constraints.
+
+### Efficient Portfolio for a Moderate Return Target
+
+I first consider a moderate target return of 6% per year, which corresponds to a monthly expected return of 0.5%. Using only the five ETFs and imposing a no-short-sales constraint, I compute the minimum-volatility portfolio that achieves this target return.
+
+The optimizer allocates most weight to BND and VIG, with smaller exposure to VWO and no allocation to VTI or VEA. This suggests that under moderate return targets, stable assets are preferred.
+
+```{r, echo=FALSE}
+ep.target6 <- efficient.portfolio(
+  er = muhat.vals,
+  cov.mat = cov.mat,
+  target.return = 0.005,
+  shorts = FALSE
+)
+
+ep.target6.summary <- data.frame(
+  Metric = c("Target Monthly Return",
+             "Monthly Volatility",
+             "Annualized Return",
+             "Annualized Volatility"),
+  Value = c(
+    sprintf("%.4f", ep.target6$er),
+    sprintf("%.4f", ep.target6$sd),
+    sprintf("%.4f", 12 * ep.target6$er),
+    sprintf("%.4f", sqrt(12) * ep.target6$sd)
+  )
+)
+
+weights.target6 <- as.numeric(ep.target6$weights)
+weights.target6[abs(weights.target6) < 1e-8] <- 0
+
+ep.target6.weights <- data.frame(
+  ETF = names(ep.target6$weights),
+  Weight = sprintf("%.4f", weights.target6)
+)
+
+W <- 100000
+ep.target6.VaR_1 <- W * (ep.target6$er + qnorm(0.01) * ep.target6$sd)
+ep.target6.VaR_5 <- W * (ep.target6$er + qnorm(0.05) * ep.target6$sd)
+
+ep.target6.var <- data.frame(
+  Metric = c("1% Normal VaR", "5% Normal VaR"),
+  Value = c(
+    sprintf("$%.0f", abs(ep.target6.VaR_1)),
+    sprintf("$%.0f", abs(ep.target6.VaR_5))
+  )
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+kable(
+  ep.target6.summary,
+  caption = "Efficient Portfolio Summary for 6% Annual Target Return",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+kable(
+  ep.target6.weights,
+  caption = "Portfolio Weights for 6% Annual Target Return",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+### Feasibility of Mixing the Risk-Free Asset with Risky ETFs
+
+I next consider whether the same 6% annual target return can be achieved more efficiently by combining the five ETFs with the risk-free asset while maintaining no short sales in the risky assets.
+
+In this sample, that approach is not economically relevant. The monthly risk-free rate of 0.00167 exceeds the expected return of the long-only global minimum variance portfolio. As a result, the capital market line is not well-defined in the usual sense, and the tangency portfolio does not provide a useful benchmark under these constraints.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, results='hide'}
+gmin.port.ns <- globalMin.portfolio(muhat.vals, cov.mat, shorts = FALSE)
+
+gmin.ns.note <- data.frame(
+  Quantity = c("Monthly Risk-Free Rate",
+               "Long-Only GMVP Monthly Return"),
+  Value = c(
+    sprintf("%.5f", rf),
+    sprintf("%.5f", gmin.port.ns$er)
+  )
+)
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+kable(
+  gmin.ns.note,
+  caption = "Why Risk-Free Asset Does Not Improve the Constrained Opportunity Set",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+Because the monthly risk-free rate exceeds the expected return of the constrained GMVP, a standard tangency portfolio cannot be formed under long-only constraints.
+
+### High-Return Portfolio Scenario
+
+Finally, I examine a more aggressive target return of 12% per year, corresponding to a monthly expected return of 1%.
+
+If such a portfolio exists, the optimizer should identify the minimum-volatility allocation that attains the required return. The resulting portfolio concentrates heavily in VIG and VWO, indicating that high return targets require substantially greater exposure to risky assets.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE, results='hide'}
+target.high <- 0.01
+
+max.monthly.return.longonly <- max(muhat.vals)
+
+high.target.feasible <- target.high <= max.monthly.return.longonly
+
+if (high.target.feasible) {
+  ep.target12 <- efficient.portfolio(
+    er = muhat.vals,
+    cov.mat = cov.mat,
+    target.return = target.high,
+    shorts = FALSE
+  )
+
+  weights.target12 <- as.numeric(ep.target12$weights)
+  weights.target12[abs(weights.target12) < 1e-8] <- 0
+
+  ep.target12.summary <- data.frame(
+    Metric = c("Target Monthly Return",
+               "Monthly Volatility",
+               "Annualized Return",
+               "Annualized Volatility"),
+    Value = c(
+      sprintf("%.4f", ep.target12$er),
+      sprintf("%.4f", ep.target12$sd),
+      sprintf("%.4f", 12 * ep.target12$er),
+      sprintf("%.4f", sqrt(12) * ep.target12$sd)
+    )
+  )
+
+  ep.target12.weights <- data.frame(
+    ETF = names(ep.target12$weights),
+    Weight = sprintf("%.4f", weights.target12)
+  )
+} else {
+  infeasible.note <- data.frame(
+    Quantity = c("Requested Monthly Target Return", "Highest Estimated Monthly ETF Return"),
+    Value = c(
+      sprintf("%.4f", target.high),
+      sprintf("%.4f", max.monthly.return.longonly)
+    )
+  )
+}
+```
+
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+
+kable(
+  ep.target12.summary,
+  caption = "Efficient Portfolio Summary for 12% Annual Target Return",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+    )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+
+kable(
+  ep.target12.weights,
+  caption = "Portfolio Weights for 12% Annual Target Return",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+    )%>%
+  column_spec(1, width = "12em") %>%
+  column_spec(2, width = "8em")
+```
+
+## Conclusion
+
+This notebook applied mean-variance portfolio theory to diversified ETFs.
+
+The analysis shows that diversification reduces portfolio volatility, while portfolio optimization remains sensitive to estimation assumptions and investment constraints.
+
+Future work could incorporate rolling-window estimation and out-of-sample backtesting to evaluate portfolio robustness over time.

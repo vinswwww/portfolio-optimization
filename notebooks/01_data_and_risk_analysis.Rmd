@@ -1,0 +1,780 @@
+---
+title: "Data Analysis"
+author: Shawn Wen
+output: html_document
+---
+This notebook performs exploratory data and risk analysis on a diversified ETF universe to examine return behavior, volatility patterns, correlation structure, and downside risk before conducting portfolio optimization.
+
+#### Contents
+1. Data Collection
+2. Return Analysis
+3. Sample Statistics
+4. Value-at-Risk Analysis
+5. Rolling Moment Statistics
+
+## 1. Data Collection
+
+```{r, include = FALSE}
+options(digits=3, width=70)
+# load packages
+library(IntroCompFinR)
+library(PerformanceAnalytics)
+library(quantmod)
+library(boot)
+library(corrplot)
+library(xtable)
+library(knitr)
+library(lubridate)
+library(tidyverse)
+library(gridExtra)
+library(knitr)
+library(kableExtra)
+```
+
+For this project, I use five Vanguard ETFs representing major asset classes: U.S. equities (VTI), fixed income (BND), developed international equities (VEA), emerging markets (VWO), and dividend-oriented equities (VIG).
+
+These five ETFs were chosen for three main reasons:
+
+- **Diversification Across Asset Classes:** The sample includes both stocks and bonds, as well as domestic and international markets.
+- **Variation in Risk Profiles:** Some assets are growth-oriented and volatile, while others are more stable.
+- **Practical Relevance:** These ETFs are popular investment vehicles frequently used by individual and institutional investors.
+
+
+### Obtaining data from Yahoo Finance
+
+The first few observations of monthly adjusted prices are shown below.
+
+```{r, echo=FALSE}
+# retrieve data for questions
+last.date = as.Date("2025-04-30")
+# last.date = Sys.Date()
+first.date = last.date - years(5)
+project.symbols = c("VTI","BND","VEA","VWO","VIG")
+project.prices <- 
+  getSymbols(project.symbols, src = 'yahoo', 
+             from = as.character(first.date), 
+             to = as.character(last.date),
+             auto.assign = TRUE, 
+             warnings = FALSE) %>% 
+  map(~Ad(get(.))) %>% 
+  reduce(merge) %>%
+  `colnames<-`(project.symbols)
+projectPrices = to.monthly(project.prices, OHLC=FALSE)
+head(projectPrices)
+```
+Because portfolio optimization is based on returns rather than price levels, monthly simple returns are computed from the price series.
+
+```{r, echo=FALSE}
+# calculate simple returns
+projectReturns = na.omit(Return.calculate(projectPrices, method = "discrete"))
+ret.mat = coredata(projectReturns)
+```
+With the dataset prepared, I next examine historical return behavior and cumulative performance before moving to formal risk measurement and optimization.
+
+### 2. Return Calculations and Preliminary Performance Analysis
+
+Monthly simple returns are computed from adjusted ETF prices using discrete returns.
+
+The figure below compares the monthly return dynamics across the five ETFs.
+
+```{r, echo = FALSE}
+grid.arrange(
+  autoplot(projectReturns[, "VTI"]),
+  autoplot(projectReturns[, "BND"]),
+  autoplot(projectReturns[, "VEA"]),
+  autoplot(projectReturns[, "VWO"]),
+  autoplot(projectReturns[, "VIG"]),
+  nrow=3
+)
+```
+
+Equity ETFs such as VTI, VEA, and VWO exhibit substantially higher volatility than BND. VIG appears comparatively more stable among equity assets. Several synchronized drawdowns are also visible。
+
+These return dynamics motivate the risk and portfolio optimization analysis conducted in the following sections.
+
+### Growth of $1 Investment(Equity Curve)
+```{r, echo=FALSE}
+chart.CumReturns(projectReturns, 
+                 wealth.index=TRUE, 
+                 legend.loc="topleft", 
+                 lwd=2, 
+                 main="Growth of $1")
+```
+```{r, include=FALSE}
+png("../figures/growth_of_1_dollar.png",
+    width = 1200,
+    height = 800,
+    res = 150)
+
+chart.CumReturns(
+    projectReturns,
+    wealth.index = TRUE,
+    legend.loc = "topleft",
+    lwd = 2,
+    main = "Growth of $1 Investment"
+)
+
+dev.off()
+```
+
+
+VTI generated the strongest cumulative performance over the sample period. BND remained comparatively stable but delivered limited growth. International equity ETFs experienced larger drawdowns during periods of market stress but recovered alongside U.S. equities during the later part of the sample.
+
+## 3. Sample Statistics
+This section evaluates the statistical properties of ETF returns using diagnostic plots, descriptive measures, confidence intervals, Sharpe ratios, and dependence structure. While Section 2 focused on visual performance patterns, the goal here is to quantify return behavior and identify implications for portfolio construction.
+
+### Diagnostic Plots of Monthly Returns
+
+To examine the distributional and time-series properties of ETF returns, diagnostic plots are constructed for each asset using the `fourPanelPlot()` function from IntroCompFinR. Those plots include:
+- a histogram with normal curve overlay,
+- a boxplot,
+- a normal Q-Q plot,
+- and the sample autocorrelation function (SACF).
+
+```{r, echo = FALSE}
+fourPanelPlot(projectReturns[, "VTI", drop=FALSE])
+fourPanelPlot(projectReturns[, "BND", drop=FALSE])
+```
+
+#### Distributional Characteristics
+
+Equity returns exhibit substantially larger dispersion and heavier tails than bond returns. The QQ plots also suggest deviations from normality, particularly in the tails of the return distributions.
+
+- Returns are approximately bell-shaped with visible tail deviations.
+- VEA and VWO exhibit comparatively heavier tails.
+- BND shows the lowest dispersion and volatility.
+- Autocorrelation appears weak across all ETFs.
+
+
+To compare the return distributions directly across all ETFs, the following group boxplot summarizes medians, dispersion, and outliers.
+
+```{r, echo = FALSE}
+boxplot(coredata(projectReturns), main="ETF Return Dispersion", col="cornflowerblue")
+```
+
+VTI, VEA, and VIG show wider spreads than BND, indicating greater variability. BND remains the most stable asset, while equity ETFs exhibit higher dispersion and occasional extreme observations.
+
+### Descriptive Statistics of Monthly Returns
+
+```{r, echo = FALSE}
+muhat.vals = colMeans(projectReturns)
+muhat.mat = as.matrix(muhat.vals)
+sigmahat2.vals = apply(projectReturns, 2, var)
+sigmahat.vals = apply(projectReturns, 2, sd)
+skew.vals = apply(projectReturns, 2, skewness)
+ekurt.vals = apply(projectReturns, 2, kurtosis)
+cov.mat = var(projectReturns)
+cor.mat = cov2cor(cov.mat)
+
+covhat.vals = cov.mat[lower.tri(cov.mat)]
+rhohat.vals = cor.mat[lower.tri(cor.mat)]
+names(covhat.vals) <- names(rhohat.vals) <- 
+  c("VTI,BND","VTI,VEA","VTI,VWO", "VTI,VIG",
+    "BND,VEA", "BND,VWO", "BND,VIG", "VEA,VWO",
+    "VEA,VIG", "VWO,VIG")
+    
+
+# empirical quantiles for VaR calculations
+q.vals = apply(projectReturns, 2, quantile, prob=c(0.01,0.05))
+
+stats.mat = rbind(muhat.vals, 
+                  sigmahat2.vals,
+                  sigmahat.vals,
+                  skew.vals,
+                  ekurt.vals,
+                  q.vals)
+rownames(stats.mat) = c("Mean", "Variance", "Std Dev", "Skewness", 
+                        "Excess Kurtosis", "1% Quantile", 
+                        "5% Quantile")
+```
+
+```{r, echo=FALSE}
+rf = 0.02/12
+plot(
+    sigmahat.vals,
+    muhat.vals,
+    xlim = c(0, 0.06),
+    ylim = c(-0.001, 0.015),
+    xlab = "Monthly Volatility (SD)",
+    ylab = "Mean Monthly Return",
+    main = "Mean–Volatility Tradeoff",
+    cex = 1.8,
+    pch = 16,
+    col = "cornflowerblue",
+    cex.lab = 1.2,
+    cex.main = 1.4,
+    cex.axis = 1.1
+)
+
+points(0, rf,
+       cex = 2,
+       pch = 16,
+       col = "darkgreen")
+
+text(
+    sigmahat.vals,
+    muhat.vals,
+    labels = colnames(projectReturns),
+    pos = 3,
+    cex = 1.1
+)
+
+text(
+    0,
+    rf,
+    labels = "Risk-Free Rate",
+    pos = 3,
+    cex = 1
+)
+
+abline(h = 0,
+       lty = 2,
+       col = "gray50")
+```
+```{r,include=FALSE}
+png("../figures/mean_volatility_tradeoff.png",
+    width = 1400,
+    height = 900,
+    res = 180)
+
+plot(
+    sigmahat.vals,
+    muhat.vals,
+    xlim = c(0, 0.06),
+    ylim = c(-0.001, 0.015),
+    xlab = "Monthly Volatility (SD)",
+    ylab = "Mean Monthly Return",
+    main = "Mean–Volatility Tradeoff",
+    cex = 1.8,
+    pch = 16,
+    col = "cornflowerblue",
+    cex.lab = 1.2,
+    cex.main = 1.4,
+    cex.axis = 1.1
+)
+
+points(0, rf,
+       cex = 2,
+       pch = 16,
+       col = "darkgreen")
+
+text(
+    sigmahat.vals,
+    muhat.vals,
+    labels = colnames(projectReturns),
+    pos = 3,
+    cex = 1.1
+)
+
+text(
+    0,
+    rf,
+    labels = "Risk-Free Rate",
+    pos = 3,
+    cex = 1
+)
+
+abline(h = 0,
+       lty = 2,
+       col = "gray50")
+
+dev.off()
+```
+
+The risk-return scatterplot shows a broadly positive relationship between average return and volatility. Equity ETFs offer higher expected returns but require greater risk exposure, while BND lies in the low-risk, low-return region.
+
+For reference, the summary statistics are reported below.
+
+```{r, echo=FALSE}
+stats_table <- data.frame(
+  ETF = colnames(projectReturns),
+  Mean = round(colMeans(projectReturns), 4),
+  Volatility = round(apply(projectReturns, 2, sd), 4),
+  Skewness = round(apply(projectReturns, 2, skewness), 4),
+  Kurtosis = round(apply(projectReturns, 2, kurtosis), 4)
+)
+
+kable(
+  stats_table,
+  caption = "Summary Statistics of ETF Monthly Returns",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+VTI has the highest average monthly return, followed by VIG and VEA, while BND has the lowest and is slightly negative over the sample. VEA and VTI are the most volatile assets, whereas BND is the most stable. Overall, the results reflect the classic tradeoff between return and risk across asset classes.
+
+### Precision of Mean and Volatility Estimates
+
+The following table shows estimated standard errors and 95% confidence intervals for the sample mean and standard deviation of each ETF return series.
+
+```{r, echo=FALSE}
+se.muhat = sigmahat.vals / sqrt(60)
+se.sigmahat = sigmahat.vals / sqrt(120)
+ci.muhat.upper = muhat.vals + 2 * se.muhat
+ci.muhat.lower = muhat.vals - 2 * se.muhat
+ci.sigmahat.upper = sigmahat.vals + 2 * se.sigmahat
+ci.sigmahat.lower = sigmahat.vals - 2 * se.sigmahat
+```
+
+```{r, echo=FALSE}
+ci_table <- data.frame(
+  ETF = names(muhat.vals),
+  `SE of Mean` = sprintf("%.4f", se.muhat),
+  `95% CI for Mean` = sprintf("(%.4f, %.4f)", ci.muhat.lower, ci.muhat.upper),
+  `SE of SD` = sprintf("%.4f", se.sigmahat),
+  `95% CI for SD` = sprintf("(%.4f, %.4f)", ci.sigmahat.lower, ci.sigmahat.upper)
+)
+
+colnames(ci_table) <- c(
+  "ETF",
+  "SE_Mean",
+  "CI95_Mean",
+  "SE_SD",
+  "CI95_SD"
+)
+
+kable(
+  ci_table,
+  caption = "Confidence Intervals for Return Estimates",
+  align = "c"
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+Mean returns are estimated less precisely than volatilities, as shown by their wider confidence intervals. For BND, the confidence interval for the mean includes zero, indicating substantial uncertainty about its average return over the sample period. In contrast, standard deviation estimates are more stable and have tighter intervals. This reflects a common empirical result in finance: expected returns are harder to estimate than risk.
+
+### Sharpe Ratio Analysis
+```{r, echo=FALSE}
+SharpeRatios = (muhat.vals - rf)/sigmahat.vals
+SharpeRatios = as.matrix(SharpeRatios, ncol=1)
+```
+
+Using a monthly risk-free rate of 0.00167, the table below reports estimated Sharpe ratios together with bootstrap standard errors and 95% confidence intervals.
+
+VTI has the highest Sharpe ratio, followed closely by VIG, indicating the strongest risk-adjusted performance in the sample. However, all confidence intervals include zero, which suggests substantial uncertainty in these estimates. Therefore, Sharpe ratio rankings should be interpreted with caution.
+
+```{r, echo=FALSE}
+sharpeRatio.boot = function(x, idx, risk.free) {
+  muhat = mean(x[idx])
+  sigmahat = sd(x[idx])
+  sharpeRatio = (muhat - risk.free)/sigmahat
+  sharpeRatio
+}
+computeSEconfintSharpe = function(x, risk.free) {
+  Sharpe.boot = boot(x, statistic=sharpeRatio.boot, R=999, risk.free=risk.free)
+  Sharpe.hat = Sharpe.boot$t0
+  SE.Sharpe = sd(Sharpe.boot$t)
+  CI.Sharpe = boot.ci(Sharpe.boot, conf = 0.95, type="norm")$normal
+  CI.Sharpe = CI.Sharpe[-1]
+  ans = c(Sharpe.hat, SE.Sharpe, CI.Sharpe)
+  names(ans) = c("Sharpe", "SE", "LCL (0.95)", "UCL (0.95)")
+  return(ans)
+}
+```
+```{r,echo=FALSE}
+set.seed(123)
+Sharpe.boot.VTI = computeSEconfintSharpe(ret.mat[, "VTI", drop=FALSE], risk.free=rf)
+Sharpe.boot.BND = computeSEconfintSharpe(ret.mat[, "BND", drop=FALSE], risk.free=rf)
+Sharpe.boot.VEA = computeSEconfintSharpe(ret.mat[, "VEA", drop=FALSE], risk.free=rf)
+Sharpe.boot.VWO = computeSEconfintSharpe(ret.mat[, "VWO", drop=FALSE], risk.free=rf)
+Sharpe.boot.VIG = computeSEconfintSharpe(ret.mat[, "VIG", drop=FALSE], risk.free=rf)
+
+Sharpe.mat = rbind(
+  Sharpe.boot.VTI,
+  Sharpe.boot.BND,
+  Sharpe.boot.VEA,
+  Sharpe.boot.VWO,
+  Sharpe.boot.VIG
+  )
+
+sharpe_table <- data.frame(
+  ETF = c("VTI","BND","VEA","VWO","VIG")[1:nrow(Sharpe.mat)],
+  `Sharpe Ratio` = sprintf("%.4f", Sharpe.mat[, "Sharpe"]),
+  `Bootstrap SE` = sprintf("%.4f", Sharpe.mat[, "SE"]),
+  `95% CI` = sprintf("(%.4f, %.4f)",
+                     Sharpe.mat[, "LCL (0.95)"],
+                     Sharpe.mat[, "UCL (0.95)"])
+  )
+
+colnames(sharpe_table) <- c(
+  "ETF",
+  "Sharpe_Ratio",
+  "Bootstrap_SE",
+  "CI95"
+)
+
+kable(
+  sharpe_table,
+  col.names = c("ETF", "Sharpe Ratio", "Bootstrap SE", "95% CI"),
+  caption = "Estimated Sharpe Ratios with Bootstrap Standard Errors and 95% Confidence Intervals",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+###  Annualized Performance Measures
+
+The table below summarizes annualized return, volatility, Sharpe ratio, and the future value of a $1 investment over five years.
+
+VTI delivers the highest annualized return (15.4%) and the strongest long-run growth, while BND has a slightly negative return but the lowest volatility. The annualized results are broadly consistent with the monthly analysis.
+
+```{r, echo=FALSE}
+muhat.annual <- 12 * muhat.vals
+sigmahat.annual <- sqrt(12) * sigmahat.vals
+rf.annual <- 12 * rf
+AnnualSharpeRatios <- (muhat.annual - rf.annual) / sigmahat.annual
+FV.fiveyears <- (1 + muhat.annual)^5
+```
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+annual_table <- data.frame(
+  ETF = names(muhat.annual),
+  `Annual Return` = sprintf("%.4f", muhat.annual),
+  `Annual Volatility` = sprintf("%.4f", sigmahat.annual),
+  `Annual Sharpe` = sprintf("%.4f", AnnualSharpeRatios),
+  `Value of $1 in 5 Years` = sprintf("%.4f", FV.fiveyears)
+)
+colnames(annual_table) <- c(
+  "ETF",
+  "Annual_Return",
+  "Annual_Volatility",
+  "Annual_Sharpe",
+  "Growth_of_1_Dollar_5Y"
+)
+
+kable(
+  annual_table,
+  caption = "Annualized Return, Risk, Sharpe Ratio, and Five-Year Growth",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center",
+    font_size = 15
+  )
+```
+### Dependence Structure of Returns
+
+```{r, echo=FALSE, fig.align='center'}
+pairs(coredata(projectReturns), col="blue")
+```
+
+Equity ETFs exhibit stronger co-movement with one another than with BND, reflecting weaker stock–bond dependence.
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+cov_table <- round(cov.mat, 5)
+
+kable(
+  cov_table,
+  col.names = c("VTI", "BND", "VEA", "VWO", "VIG"),
+  digits = 5,
+  caption = "Sample Covariance Matrix of Monthly Returns",
+  align = "c"
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+BND displays weaker covariance with equity ETFs, highlighting its diversification role.
+
+### Correlation Structure of Returns
+
+```{r, echo=FALSE, fig.align='center'}
+corrplot.mixed(cor.mat, upper="ellipse")
+```
+
+The strongest relationship is between VTI and VIG (0.939), reflecting their similar exposure to U.S. equities. The weakest correlation is between VIG and VWO (0.541). Because BND has lower correlations with the equity ETFs, it offers the greatest diversification benefits in a multi-asset portfolio.
+
+Before moving from descriptive statistics to risk measurement, the return distribution and correlation results suggest that the ETFs differ not only in average performance, but also in downside exposure. Therefore, the next section applies Value-at-Risk to quantify potential monthly losses under both normal and empirical assumptions.
+
+## 4. Value-at-Risk Analysis
+
+This section compares parametric normal VaR and empirical historical VaR for the five ETFs at the 5% and 1% levels.
+
+```{r, echo=FALSE}
+Value.at.Risk005 = function(x, p=0.05, w=100000, 
+                         method=c("normal", "empirical"),
+                         return.type=c("cc", "simple")) {
+	method=method[1]
+  return.type=return.type[1]
+  x = as.matrix(x)
+  if (method == "normal") {
+	  q = apply(x, 2, mean) + apply(x, 2, sd)*qnorm(p)
+  } else {    
+    q = apply(x, 2, quantile, p)
+  }
+  if (return.type == "simple") {
+    VaR = q*w
+  } else {
+	  VaR = (exp(q) - 1)*w
+  }
+	return(VaR)
+}
+
+ValueAtRisk.boot005 = function(x, idx, p=0.05, w=100000,
+                            method=c("normal", "empirical"),
+                            return.type=c("cc", "simple")) {
+  method = method[1]
+  return.type = return.type[1]
+  if (method == "normal") {
+	  q = mean(x[idx]) + sd(x[idx])*qnorm(p)
+  } else {
+    q = quantile(x[idx], p)
+  }
+  if (return.type == "cc") {
+	  VaR = (exp(q) - 1)*w
+  } else {
+    VaR = q*w
+  }
+	VaR
+}
+computeSEconfintVaR005 = function(x, p=0.05, w=100000,
+                               method=c("normal", "empirical"),
+                               return.type=c("cc", "simple")) {
+  VaR.boot = boot(x, statistic=ValueAtRisk.boot005, p=p, R=999)
+  VaR.hat = VaR.boot$t0
+  SE.VaR = sd(VaR.boot$t)
+  CI.VaR = boot.ci(VaR.boot, conf = 0.95, type="norm")$normal
+  CI.VaR = CI.VaR[-1]
+  ans = c(VaR.hat, SE.VaR, CI.VaR)
+  names(ans) = c("VaR.05", "SE", "LCL (0.95)", "UCL (0.95)")
+  return(ans)
+}
+```
+
+```{r, echo=FALSE}
+Value.at.Risk001 = function(x, p=0.01, w=100000, 
+                         method=c("normal", "empirical"),
+                         return.type=c("cc", "simple")) {
+	method=method[1]
+  return.type=return.type[1]
+  x = as.matrix(x)
+  if (method == "normal") {
+	  q = apply(x, 2, mean) + apply(x, 2, sd)*qnorm(p)
+  } else {    
+    q = apply(x, 2, quantile, p)
+  }
+  if (return.type == "simple") {
+    VaR = q*w
+  } else {
+	  VaR = (exp(q) - 1)*w
+  }
+	return(VaR)
+}
+
+ValueAtRisk.boot001 = function(x, idx, p=0.01, w=100000,
+                            method=c("normal", "empirical"),
+                            return.type=c("cc", "simple")) {
+  method = method[1]
+  return.type = return.type[1]
+  if (method == "normal") {
+	  q = mean(x[idx]) + sd(x[idx])*qnorm(p)
+  } else {
+    q = quantile(x[idx], p)
+  }
+  if (return.type == "cc") {
+	  VaR = (exp(q) - 1)*w
+  } else {
+    VaR = q*w
+  }
+	VaR
+}
+computeSEconfintVaR001 = function(x, p=0.01, w=100000,
+                               method=c("normal", "empirical"),
+                               return.type=c("cc", "simple")) {
+  VaR.boot = boot(x, statistic=ValueAtRisk.boot001, p=p, R=999)
+  VaR.hat = VaR.boot$t0
+  SE.VaR = sd(VaR.boot$t)
+  CI.VaR = boot.ci(VaR.boot, conf = 0.95, type="norm")$normal
+  CI.VaR = CI.VaR[-1]
+  ans = c(VaR.hat, SE.VaR, CI.VaR)
+  names(ans) = c("VaR.01", "SE", "LCL (0.95)", "UCL (0.95)")
+  return(ans)
+}
+```
+
+```{r, echo = FALSE}
+set.seed(123)
+VaR.boot.VTI005 = computeSEconfintVaR005(ret.mat[, "VTI", drop=FALSE])
+VaR.boot.BND005 = computeSEconfintVaR005(ret.mat[, "BND", drop=FALSE])
+VaR.boot.VEA005 = computeSEconfintVaR005(ret.mat[, "VEA", drop=FALSE])
+VaR.boot.VWO005 = computeSEconfintVaR005(ret.mat[, "VWO", drop=FALSE])
+VaR.boot.VIG005 = computeSEconfintVaR005(ret.mat[, "VIG", drop=FALSE])
+
+VaR.boot.VTI001 = computeSEconfintVaR001(ret.mat[, "VTI", drop=FALSE])
+VaR.boot.BND001 = computeSEconfintVaR001(ret.mat[, "BND", drop=FALSE])
+VaR.boot.VEA001 = computeSEconfintVaR001(ret.mat[, "VEA", drop=FALSE])
+VaR.boot.VWO001 = computeSEconfintVaR001(ret.mat[, "VWO", drop=FALSE])
+VaR.boot.VIG001 = computeSEconfintVaR001(ret.mat[, "VIG", drop=FALSE])
+```
+
+```{r,echo=FALSE}
+var_normal_5 <- rbind(
+  VTI = VaR.boot.VTI005,
+  BND = VaR.boot.BND005,
+  VEA = VaR.boot.VEA005,
+  VWO = VaR.boot.VWO005,
+  VIG = VaR.boot.VIG005
+)
+
+var_normal_1 <- rbind(
+  VTI = VaR.boot.VTI001,
+  BND = VaR.boot.BND001,
+  VEA = VaR.boot.VEA001,
+  VWO = VaR.boot.VWO001,
+  VIG = VaR.boot.VIG001
+)
+
+var_normal_table <- data.frame(
+  ETF = rownames(var_normal_5),
+  `Normal VaR 5%` = sprintf("%.0f", var_normal_5[, 1]),
+  `SE (5%)` = sprintf("%.0f", var_normal_5[, 2]),
+  `95% CI (5%)` = sprintf("(%.0f, %.0f)", var_normal_5[, 3], var_normal_5[, 4]),
+  `Normal VaR 1%` = sprintf("%.0f", var_normal_1[, 1]),
+  `SE (1%)` = sprintf("%.0f", var_normal_1[, 2]),
+  `95% CI (1%)` = sprintf("(%.0f, %.0f)", var_normal_1[, 3], var_normal_1[, 4])
+)
+
+kable(
+  var_normal_table,
+  col.names = c("ETF", "Normal VaR 5%", "SE (5%)", "95% CI (5%)",
+                "Normal VaR 1%", "SE (1%)", "95% CI (1%)"),
+  caption = "Normal Value-at-Risk Estimates with Bootstrap Standard Errors and 95% Confidence Intervals",
+  align = "c",
+  row.names = FALSE
+) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condensed"),
+    position = "center",
+    font_size = 15
+  )
+```
+
+
+Historical empirical VaR estimates are reported below for comparison.
+
+```{r, echo=FALSE}
+VaR.empirical.05 = Value.at.Risk005(ret.mat, p=0.05, 
+                                 method="empirical",
+                                 return.type="simple")
+VaR.empirical.01 = Value.at.Risk001(ret.mat, p=0.01, 
+                                 method="empirical",
+                                 return.type="simple")
+
+var_empirical_table <- data.frame(
+  ETF = names(VaR.empirical.05),
+  `Empirical VaR 5%` = sprintf("%.0f", as.numeric(VaR.empirical.05)),
+  `Empirical VaR 1%` = sprintf("%.0f", as.numeric(VaR.empirical.01))
+)
+
+kable(
+  var_empirical_table,
+  col.names = c("ETF", "Empirical VaR 5%", "Empirical VaR 1%"),
+  caption = "Empirical Value-at-Risk Estimates",
+  align = "c",
+  row.names = FALSE
+)  %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "condense"),
+    position = "center",
+    font_size = 15
+  )
+```
+### Comparison of Normal and Empirical VaR
+
+The normal VaR estimates are consistently more conservative than the empirical VaR estimates, producing larger losses in absolute value across all five ETFs. This suggests that the normal distribution may overstate downside tail risk for this sample.
+
+## 5. Rolling Moment Statistics
+
+This section studies how risk and expected returns evolve over time.
+
+```{r, echo=FALSE, fig.align='center'}
+roll.muhat = rollapply(projectReturns, width=24, by=1, 
+                       by.column=TRUE, FUN=mean, 
+                       align="right")
+plot(na.omit(roll.muhat), main="24-month rolling estimates of expected return", multi.panel=FALSE, lwd=2,
+col=c("black", "red", "green", "blue", "purple"), lty=c("solid", "solid", "solid", "solid", "solid"),
+major.ticks="years", grid.ticks.on="years", legend.loc = "topleft")
+```
+```{r, include=FALSE}
+png("../figures/rolling_expected_returns.png",
+    width = 1200,
+    height = 800,
+    res = 150)
+
+plot(
+  na.omit(roll.muhat),
+  main = "24-month rolling estimates of expected return",
+  multi.panel = FALSE,
+  lwd = 2,
+  col = c("black", "red", "green", "blue", "purple"),
+  lty = c("solid", "solid", "solid", "solid", "solid"),
+  major.ticks = "years",
+  grid.ticks.on = "years",
+  legend.loc = "topleft"
+)
+
+dev.off()
+```
+
+Rolling expected returns vary substantially over time, particularly during the 2023–2024 market recovery. Equity ETFs experience stronger improvements than BND, suggesting that expected returns are not stable across the sample period. These dynamics indicate that constant-parameter models may provide an incomplete description of return behavior.
+
+```{r, echo=FALSE, fig.align='center'}
+roll.sigma = rollapply(projectReturns, width=24, by=1, 
+                       by.column=TRUE, FUN=sd, 
+                       align="right")
+
+plot(na.omit(roll.sigma),
+     main="24-month rolling estimates of volatility",
+     multi.panel=FALSE,
+     lwd=2,
+     col=c("black", "red", "green", "blue", "purple"),
+     lty=c("solid", "solid", "solid", "solid", "solid"),
+     major.ticks="years",
+     grid.ticks.on="years",
+     legend.loc="topleft")
+```
+
+Rolling volatility estimates display clear time variation and volatility clustering. Equity ETFs experienced elevated risk during 2022–2023, followed by declining volatility during the later part of the sample. BND consistently remains the least volatile asset.
+
+The rolling moment results confirm that both expected returns and risk are time-varying. Motivated by these findings, we now move to portfolio theory, examining how diversification across the five ETFs can enhance the overall risk-return profile.
+```{r, echo=FALSE}
+write.csv(
+  data.frame(Date = index(project.prices),
+             coredata(project.prices)),
+  "../data/prices.csv",
+  row.names = FALSE
+)
+write.csv(
+  data.frame(Date = index(projectReturns),
+             coredata(projectReturns)),
+  "../data/returns.csv",
+  row.names = FALSE
+)
+```
+

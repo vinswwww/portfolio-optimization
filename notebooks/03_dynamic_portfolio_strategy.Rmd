@@ -1,0 +1,283 @@
+---
+title: "Dynamic Portfolio Strategy"
+author: Shawn Wen
+output: html_document
+---
+
+This notebook evaluates rolling-window portfolio strategies using out-of-sample backtesting. Static portfolio optimization assumes that expected returns and covariance structures remain stable through time. In practice, portfolio parameters must be re-estimated dynamically.
+
+
+#### Contents
+1. Data Loading
+2. Rolling Window Framework
+3. Rolling Portfolio Construction
+4. Cumulative Return Comparison
+5. Performance Summary
+6. Conclusions
+
+## 1. Data Loading
+
+```{r, message=FALSE, warning=FALSE, echo=FALSE}
+options(digits = 4, width = 90)
+
+library(IntroCompFinR)
+library(PerformanceAnalytics)
+library(quantmod)
+library(boot)
+library(corrplot)
+library(xtable)
+library(knitr)
+library(lubridate)
+library(tidyverse)
+library(gridExtra)
+library(knitr)
+library(kableExtra)
+```
+
+The cleaned monthly return data were exported from Notebook 1 and are loaded here from the `data/` folder.
+
+```{r, echo=FALSE}
+returns_path <- c("../data/returns.csv", "data/returns.csv")
+returns_df <- read.csv(returns_path[file.exists(returns_path)][1], check.names = FALSE)
+
+names(returns_df)[1] <- "Date"
+
+parse_project_date <- function(x) {
+  x <- as.character(x)
+  d <- as.Date(x, format = "%Y-%m-%d")
+  if (all(is.na(d))){
+    d <- as.Date(zoo::as.yearmon(x, "%b %Y"), frac = 1)
+  }
+  return(d)
+}
+
+returns_df$Date <- parse_project_date(returns_df$Date)
+
+projectReturns <- xts(returns_df[, -1], order.by = returns_df$Date)
+```
+
+```{r}
+head(projectReturns)
+```
+
+## 2. Rolling Window Framework
+Static portfolio optimization assumes constant expected returns and covariance estimates through time. In practice, these quantities must be estimated dynamically using historical information.
+
+This notebook implements a 36-month rolling-window framework. Portfolio weights are re-estimated each month using historical data and applied to the following month out-of-sample.
+
+The rolling framework avoids look-ahead bias by using only historical information available at each point in time.
+
+```{r, echo=FALSE}
+rolling_window <- 36
+n_obs <- nrow(projectReturns)
+dates <- index(projectReturns)
+assets <- colnames(projectReturns)
+```
+
+```{r, echo=FALSE}
+# At each iteration, the estimation window rolls forward by one month, allowing portfolio weights to adapt dynamically to new information.
+for (i in (rolling_window + 1):n_obs) {
+  train_returns <- projectReturns[
+    (i - rolling_window):(i - 1),
+  ]
+  test_return <- projectReturns[i, ]
+}
+```
+
+## 3. Rolling Portfolio Construction
+
+This backtest compares several portfolios. The goal is to evaluate whether optimized portfolios improve risk-adjusted performance relative to an equally-weighted benchmark.
+
+```{r, echo=FALSE}
+# Equal-weighted portfolio
+equal_weight_portfolio <- function(returns_window) {
+  n_assets <- ncol(returns_window)
+  rep(1 / n_assets, n_assets)
+}
+
+# Global minimum variance portfolio using IntroCompFinR
+gmvp_portfolio <- function(returns_window) {
+  mu <- colMeans(returns_window)
+  Sigma <- cov(returns_window)
+  gmin.port <- globalMin.portfolio(mu, Sigma)
+  as.numeric(gmin.port$weights)
+}
+
+# Tangency portfolio using IntroCompFinR
+tangency_portfolio <- function(returns_window, rf) {
+  mu <- colMeans(returns_window)
+  Sigma <- cov(returns_window)
+  result <- tryCatch(
+    tangency.portfolio(
+      mu,
+      Sigma,
+      risk.free = rf
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(result)) {
+    return(rep(NA, ncol(returns_window)))
+  }
+  as.numeric(result$weights)
+}
+
+# 60/40 benchmark portfolio
+sixty_forty_portfolio <- function(returns_window) {
+  assets <- colnames(returns_window)
+
+  weights <- rep(0, length(assets))
+  names(weights) <- assets
+
+  weights["VTI"] <- 0.60
+  weights["BND"] <- 0.40
+
+  as.numeric(weights)
+}
+```
+
+Portfolios are evaluated using a rolling-window backtesting framework. At each rebalancing date, the previous 36 months of returns are used to estimate portfolio weights. These weights are then applied to the next month's realized returns.
+
+```{r, echo=FALSE}
+ewp_returns <- c()
+gmvp_returns <- c()
+tan_returns <- c()
+sf_returns <- c()
+backtest_dates <- c()
+```
+
+```{r, echo=FALSE}
+for (i in (rolling_window + 1):nrow(projectReturns)) {
+
+  # Use previous rolling_window months as estimation window
+  train_returns <- projectReturns[(i - rolling_window):(i - 1), ]
+  # Use current month as out-of-sample test return
+  test_return <- projectReturns[i, ]
+
+  w_ewp <- equal_weight_portfolio(train_returns)
+  w_gmvp <- gmvp_portfolio(train_returns)
+  w_tan <- tangency_portfolio(train_returns, rf)
+  if (any(is.na(w_tan))) {
+    w_tan <- equal_weight_portfolio(train_returns)
+  }
+  
+  w_sf <- sixty_forty_portfolio(train_returns)
+
+  # Compute realized out-of-sample returns
+  ewp_returns <- c(
+    ewp_returns,
+    sum(w_ewp * as.numeric(test_return))
+  )
+
+  gmvp_returns <- c(
+    gmvp_returns,
+    sum(w_gmvp * as.numeric(test_return))
+  )
+
+  tan_returns <- c(
+    tan_returns,
+    sum(w_tan * as.numeric(test_return))
+  )
+
+  sf_returns <- c(
+    sf_returns,
+    sum(w_sf * as.numeric(test_return))
+  )
+
+  # Store backtest date
+  backtest_dates <- c(
+    backtest_dates,
+    as.character(index(test_return))
+  )
+}
+```
+
+
+```{r, echo=FALSE}
+backtest_returns <- xts(
+  data.frame(
+    Equal_Weight = ewp_returns,
+    GMVP = gmvp_returns,
+    Tangency = tan_returns,
+    Sixty_Forty = sf_returns
+  ),
+  order.by = as.Date(backtest_dates)
+)
+
+head(backtest_returns)
+```
+
+The resulting object contains the monthly out-of-sample returns for each strategy. These return series will be used to compare cumulative performance, risk-adjusted returns, and drawdowns.
+
+## 4. Cumulative Return Comparison
+
+The cumulative return paths below compare the out-of-sample performance of the rolling portfolio strategies.
+
+```{r, echo=FALSE}
+chart.CumReturns(
+  backtest_returns,
+  legend.loc = "topleft",
+  main = "Cumulative Returns of Rolling Portfolio Strategies"
+)
+```
+
+```{r,include=FALSE}
+png("../figures/cumulative_returns_rolling_portfolios.png",
+    width = 1200,
+    height = 800,
+    res = 150)
+chart.CumReturns(
+  backtest_returns,
+  legend.loc = "topleft",
+  main = "Cumulative Returns of Rolling Portfolio Strategies"
+)
+dev.off()
+```
+
+
+The cumulative return plot compares the realized out-of-sample performance of each rolling portfolio strategy. In this sample, the tangency strategy delivers the strongest cumulative return, while the equal-weighted portfolio also performs competitively. The GMVP has much lower growth, reflecting its conservative risk-minimization objective.
+
+## 5. Performance Summary
+
+```{r, echo=FALSE}
+performance_table <- data.frame(
+  Strategy = colnames(backtest_returns),
+  Annual_Return = as.numeric(Return.annualized(backtest_returns)),
+  Annual_Volatility = as.numeric(StdDev.annualized(backtest_returns)),
+  Annual_Sharpe = as.numeric(SharpeRatio.annualized(backtest_returns, Rf = 0.02/12)),
+  Max_Drawdown = as.numeric(maxDrawdown(backtest_returns))
+)
+
+kable(
+  performance_table,
+  digits = 4,
+  caption = "Out-of-Sample Performance Summary"
+)%>%
+  kable_styling(
+    full_width = FALSE, 
+    position = "center",
+    font_size = 15
+    )
+```
+
+The results highlight the instability of mean-variance optimization under rolling estimation. While optimized portfolios perform well in-sample, simple benchmark allocations such as the equal-weighted and 60/40 portfolios remain highly competitive out-of-sample.
+
+The rolling GMVP achieves lower volatility, but this comes at the cost of substantially weaker realized returns.
+
+## 6. Conclusions
+
+This notebook implemented a rolling-window portfolio backtesting framework using five diversified Vanguard ETFs.
+
+The results show that optimized portfolios are highly sensitive to estimation error under rolling mean-variance optimization. While the GMVP successfully reduced volatility, its realized out-of-sample returns were substantially weaker than simpler benchmark allocations.
+
+Among all strategies, the traditional 60/40 portfolio delivered the strongest overall out-of-sample performance, achieving the highest Sharpe ratio and the smallest maximum drawdown. These findings highlight the practical robustness of simple allocation rules relative to highly optimized portfolios.
+
+The tangency portfolio frequently became infeasible because the estimated excess returns were insufficient relative to the risk-free rate. In many rolling periods, the tangency portfolio could not be constructed and defaulted to the equal-weight portfolio.
+
+Future extensions could incorporate:
+
+- Transaction costs
+
+- Shrinkage covariance estimation
+
+- Machine learning return forecasts
+
